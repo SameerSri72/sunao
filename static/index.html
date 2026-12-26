@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sunao · सुनाओ</title>
+<style>
+  :root { --bg:#faf7f2; --ink:#212529; --soft:#5c636a; --line:#e6e0d4; --accent:#d9480f;
+          --good:#2b7a3d; --bad:#b3261e; --miss:#8a6100; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); line-height:1.6;
+         font-family:"Noto Sans Devanagari","Nirmala UI","Segoe UI",system-ui,sans-serif; }
+  main { max-width:560px; margin:auto; padding:20px 16px 48px; }
+  h1 { font-size:1.6rem; margin:0; }
+  .sub { color:var(--soft); margin:0 0 16px; }
+  section { background:#fff; border:1px solid var(--line); border-radius:14px; padding:14px 16px; margin-bottom:14px; }
+  h2 { font-size:1rem; margin:0 0 6px; }
+  ol { margin:0; padding-left:1.6rem; }
+  ol li { padding:1px 6px; border-radius:6px; }
+  ol li.proof { background:#fde8e6; outline:2px solid var(--bad); }
+  button { width:100%; min-height:54px; border:0; border-radius:12px; font:600 1.1rem inherit; font-family:inherit;
+           color:#fff; background:var(--accent); cursor:pointer; }
+  button:disabled { opacity:.55; cursor:default; }
+  button.recording { background:var(--bad); }
+  button:focus-visible { outline:3px solid var(--ink); outline-offset:2px; }
+  #status { min-height:1.6em; margin:8px 0 14px; text-align:center; color:var(--soft); }
+  .result { border-top:1px solid var(--line); padding:8px 0; }
+  .tag { font-weight:700; }
+  .got_it .tag { color:var(--good); } .mixed_up .tag { color:var(--bad); }
+  .missed .tag { color:var(--miss); } .not_sure .tag { color:var(--soft); }
+  .source { border-left:3px solid var(--bad); padding-left:10px; margin-top:4px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Sunao · सुनाओ</h1>
+  <p class="sub">You explain the book. Sunao checks you against the page.</p>
+  <button id="talk">Start: tell me the story</button>
+  <p id="status" role="status"></p>
+  <section id="answer" hidden>
+    <h2>You said</h2><p id="transcript"></p>
+    <div id="results"></div>
+  </section>
+  <section><h2 id="title"></h2><ol id="lines"></ol></section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const LABELS = { got_it:"✓ Got it", missed:"○ Missed", mixed_up:"✗ Mixed up", not_sure:"? Not sure" };
+const MAX_MS = 25000;  // Saaras accepts up to 30 seconds per clip
+let recorder = null, timer = null;
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  node.className = className; node.textContent = text;
+  return node;
+}
+
+async function api(url, options) {
+  const response = await fetch(url, options);
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw new Error(typeof body.detail === "string" ? body.detail : "Something went wrong.");
+  }
+  return response;
+}
+
+function play(url) {
+  return new Promise((resolve, reject) => {
+    const audio = new Audio(url);
+    audio.onended = resolve;
+    audio.onerror = () => reject(new Error("Could not play the audio."));
+    audio.play().catch(reject);
+  });
+}
+
+async function start() {
+  $("talk").disabled = true;
+  $("answer").hidden = true;
+  document.querySelectorAll(".proof").forEach(li => li.classList.remove("proof"));
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    $("status").textContent = "अच्छा, फिर क्या हुआ?";
+    await play("/api/question");
+    const chunks = [];
+    recorder = new MediaRecorder(stream);
+    recorder.ondataavailable = e => chunks.push(e.data);
+    recorder.onstop = () => {
+      stream.getTracks().forEach(t => t.stop());
+      const blob = new Blob(chunks, { type: recorder.mimeType });
+      recorder = null;
+      send(blob);
+    };
+    recorder.start();
+    timer = setTimeout(stop, MAX_MS);
+    $("talk").textContent = "Done";
+    $("talk").classList.add("recording");
+    $("status").textContent = "Listening…";
+  } catch (error) {
+    stream?.getTracks().forEach(t => t.stop());
+    $("status").textContent = error.name === "NotAllowedError"
+      ? "Please allow the microphone, then try again." : error.message;
+  }
+  $("talk").disabled = false;
+}
+
+function stop() {
+  clearTimeout(timer);
+  $("talk").disabled = true;
+  $("talk").classList.remove("recording");
+  recorder.stop();
+}
+
+async function send(blob) {
+  $("status").textContent = "Checking against the page…";
+  try {
+    const form = new FormData();
+    form.append("audio", blob, "retelling");
+    const data = await (await api("/api/retell", { method:"POST", body:form })).json();
+    show(data);
+    await play(`data:audio/wav;base64,${data.feedback_audio}`);
+  } catch (error) {
+    $("status").textContent = error.message;
+  }
+  $("talk").textContent = "Try again";
+  $("talk").disabled = false;
+}
+
+function show(data) {
+  $("transcript").textContent = data.transcript;
+  $("status").textContent = data.feedback;
+  $("results").replaceChildren(...data.results.map(r => {
+    const row = el("div", `result ${r.verdict}`, "");
+    row.append(el("span", "tag", LABELS[r.verdict]), ` · ${r.text}`);
+    if (r.verdict === "mixed_up") {
+      row.append(el("div", "source", `Line ${r.line_nos.join(", ")}: ${r.source}`));
+      r.line_nos.forEach(n => $("lines").children[n - 1].classList.add("proof"));
+    }
+    return row;
+  }));
+  $("answer").hidden = false;
+}
+
+$("talk").onclick = () => recorder ? stop() : start();
+api("/api/page").then(r => r.json()).then(page => {
+  $("title").textContent = `${page.title} · ${page.author}`;
+  $("lines").replaceChildren(...page.lines.map(line => el("li", "", line)));
+}).catch(error => { $("status").textContent = error.message; });
+</script>
+</body>
+</html>
