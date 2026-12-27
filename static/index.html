@@ -24,9 +24,16 @@
   button.recording { background:var(--bad); }
   button:focus-visible { outline:3px solid var(--ink); outline-offset:2px; }
   #status { min-height:1.6em; margin:8px 0 14px; text-align:center; color:var(--soft); }
+  label { display:block; font-weight:600; margin:10px 0 4px; }
+  select, textarea, input[type=file] { width:100%; font:inherit; font-size:1rem; padding:10px;
+    border:1px solid var(--line); border-radius:10px; background:#fff; color:var(--ink); }
+  textarea { min-height:170px; resize:vertical; }
+  summary { font-weight:600; cursor:pointer; min-height:32px; }
+  #use { margin-top:12px; }
+  #addStatus { min-height:1.6em; margin:8px 0 0; color:var(--soft); }
   .result { border-top:1px solid var(--line); padding:8px 0; }
   .tag { font-weight:700; }
-  .got_it .tag { color:var(--good); } .mixed_up .tag { color:var(--bad); }
+  .got_it .tag, .supported .tag { color:var(--good); } .mixed_up .tag, .contradicted .tag { color:var(--bad); }
   .missed .tag { color:var(--miss); } .not_sure .tag { color:var(--soft); }
   .source { border-left:3px solid var(--bad); padding-left:10px; margin-top:4px; }
 </style>
@@ -39,15 +46,30 @@
   <p id="status" role="status"></p>
   <section id="answer" hidden>
     <h2>You said</h2><p id="transcript"></p>
+    <div id="claims"></div>
+    <h2>What the page says</h2>
     <div id="results"></div>
+  </section>
+  <section>
+    <details id="add">
+      <summary>Use a page from your own book</summary>
+      <label for="language">Language of the book</label><select id="language"></select>
+      <label for="photo">Photo of the page</label><input id="photo" type="file" accept="image/*">
+      <label for="text">Page text: fix any mistakes, or paste it here</label>
+      <textarea id="text" maxlength="4000"></textarea>
+      <button id="use">Use this page</button>
+      <p id="addStatus" role="status"></p>
+    </details>
   </section>
   <section><h2 id="title"></h2><ol id="lines"></ol></section>
 </main>
 <script>
 const $ = id => document.getElementById(id);
-const LABELS = { got_it:"✓ Got it", missed:"○ Missed", mixed_up:"✗ Mixed up", not_sure:"? Not sure" };
+const LABELS = { got_it:"✓ Got it", missed:"○ Missed", mixed_up:"✗ Mixed up", not_sure:"? Not sure",
+                 supported:"✓ Right", contradicted:"✗ Mixed up" };
 const MAX_MS = 25000;  // Saaras accepts up to 30 seconds per clip
-let recorder = null, timer = null;
+const MAX_PHOTO_SIDE = 2000;
+let recorder = null, timer = null, page = null;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -80,8 +102,8 @@ async function start() {
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    $("status").textContent = "अच्छा, फिर क्या हुआ?";
-    await play("/api/question");
+    $("status").textContent = "Listen to the question…";
+    await play(`/api/question/${page.id}`);
     const chunks = [];
     recorder = new MediaRecorder(stream);
     recorder.ondataavailable = e => chunks.push(e.data);
@@ -116,6 +138,7 @@ async function send(blob) {
   try {
     const form = new FormData();
     form.append("audio", blob, "retelling");
+    form.append("page_id", page.id);
     const data = await (await api("/api/retell", { method:"POST", body:form })).json();
     show(data);
     await play(`data:audio/wav;base64,${data.feedback_audio}`);
@@ -129,6 +152,16 @@ async function send(blob) {
 function show(data) {
   $("transcript").textContent = data.transcript;
   $("status").textContent = data.feedback;
+  const claims = data.claims.filter(c => c.verdict in LABELS && c.verdict !== "not_sure");
+  $("claims").replaceChildren(...claims.map(c => {
+    const row = el("div", `result ${c.verdict}`, "");
+    row.append(el("span", "tag", LABELS[c.verdict]), ` · ${c.text}`);
+    if (c.verdict === "contradicted") {
+      row.append(el("div", "source", `Line ${c.line_no}: ${c.source}`));
+      $("lines").children[c.line_no - 1].classList.add("proof");
+    }
+    return row;
+  }));
   $("results").replaceChildren(...data.results.map(r => {
     const row = el("div", `result ${r.verdict}`, "");
     row.append(el("span", "tag", LABELS[r.verdict]), ` · ${r.text}`);
@@ -141,11 +174,64 @@ function show(data) {
   $("answer").hidden = false;
 }
 
-$("talk").onclick = () => recorder ? stop() : start();
-api("/api/page").then(r => r.json()).then(page => {
-  $("title").textContent = `${page.title} · ${page.author}`;
+function setPage(newPage) {
+  page = newPage;
+  $("title").textContent = [page.title, page.author].filter(Boolean).join(" · ");
   $("lines").replaceChildren(...page.lines.map(line => el("li", "", line)));
-}).catch(error => { $("status").textContent = error.message; });
+  $("lines").lang = page.language;
+  $("answer").hidden = true;
+  $("status").textContent = "";
+  $("talk").textContent = "Start: tell me the story";
+}
+
+// Shrink the photo and turn it into JPEG, whatever format the phone gave us
+async function toJpeg(file) {
+  const image = await createImageBitmap(file, { imageOrientation:"from-image" });
+  const scale = Math.min(1, MAX_PHOTO_SIDE / Math.max(image.width, image.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(image.width * scale);
+  canvas.height = Math.round(image.height * scale);
+  canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+  return new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.85));
+}
+
+async function addStep(message, work) {
+  $("use").disabled = $("photo").disabled = true;
+  $("addStatus").textContent = message;
+  try { $("addStatus").textContent = await work(); }
+  catch (error) { $("addStatus").textContent = error.message; }
+  $("use").disabled = $("photo").disabled = false;
+}
+
+$("photo").onchange = () => $("photo").files[0] && addStep("Reading your page…", async () => {
+  const form = new FormData();
+  form.append("image", await toJpeg($("photo").files[0]), "page.jpg");
+  form.append("language", $("language").value);
+  $("text").value = (await (await api("/api/photo", { method:"POST", body:form })).json()).text;
+  return "Check the text, then use this page.";
+});
+
+$("use").onclick = () => addStep("Finding what is worth remembering…", async () => {
+  const form = new FormData();
+  form.append("text", $("text").value);
+  form.append("language", $("language").value);
+  setPage(await (await api("/api/pages", { method:"POST", body:form })).json());
+  $("add").open = false;
+  $("talk").focus();
+  scrollTo({ top:0 });
+  return "";
+});
+
+$("talk").onclick = () => recorder ? stop() : start();
+$("talk").disabled = true;
+Promise.all([api("/api/languages"), api("/api/sample")])
+  .then(responses => Promise.all(responses.map(r => r.json())))
+  .then(([languages, sample]) => {
+    $("language").replaceChildren(...Object.entries(languages).map(([code, name]) => new Option(name, code)));
+    setPage(sample);
+    $("talk").disabled = false;
+  })
+  .catch(error => { $("status").textContent = error.message; });
 </script>
 </body>
 </html>
