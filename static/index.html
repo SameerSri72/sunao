@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
 <title>Sunao · सुनाओ</title>
 <style>
   :root { --bg:#faf7f2; --ink:#212529; --soft:#5c636a; --line:#e6e0d4; --accent:#d9480f;
@@ -18,7 +19,7 @@
   ol { margin:0; padding-left:1.6rem; }
   ol li { padding:1px 6px; border-radius:6px; }
   ol li.proof { background:#fde8e6; outline:2px solid var(--bad); }
-  button { width:100%; min-height:54px; border:0; border-radius:12px; font:600 1.1rem inherit; font-family:inherit;
+  button { width:100%; min-height:54px; border:0; border-radius:12px; font-family:inherit; font-size:1.1rem; font-weight:600;
            color:#fff; background:var(--accent); cursor:pointer; }
   button:disabled { opacity:.55; cursor:default; }
   button.recording { background:var(--bad); }
@@ -35,6 +36,12 @@
   .tag { font-weight:700; }
   .got_it .tag, .supported .tag { color:var(--good); } .mixed_up .tag, .contradicted .tag { color:var(--bad); }
   .missed .tag { color:var(--miss); } .not_sure .tag { color:var(--soft); }
+  button.quiet { background:#fff; color:var(--accent); border:1px solid var(--accent); min-height:46px; font-size:1rem; margin-top:10px; }
+  #remember details { margin-top:12px; }
+  #results { margin-bottom:4px; } #answer h2 + div, #claims { margin-bottom:14px; }
+  .hint { color:var(--soft); margin:0 0 10px; }
+  .right .tag { color:var(--good); } .wrong .tag, .no_answer .tag { color:var(--miss); }
+  [hidden] { display:none !important; }
   .source { border-left:3px solid var(--bad); padding-left:10px; margin-top:4px; }
 </style>
 </head>
@@ -50,6 +57,16 @@
     <h2>What the page says</h2>
     <div id="results"></div>
   </section>
+  <section id="remember" hidden>
+    <h2>Remember</h2>
+    <p class="hint" id="due" role="status"></p>
+    <div id="recalled"></div>
+    <button id="recall">Ask me a question</button>
+    <p class="hint" id="recallStatus" role="status"></p>
+    <button id="skip" class="quiet">Demo: skip ahead to that day</button>
+    <details><summary>What Sunao will ask you</summary><ul id="questions"></ul>
+      <button id="forget" class="quiet">Clear these questions</button></details>
+  </section>
   <section>
     <details id="add">
       <summary>Use a page from your own book</summary>
@@ -61,14 +78,19 @@
       <p id="addStatus" role="status"></p>
     </details>
   </section>
-  <section><h2 id="title"></h2><ol id="lines"></ol></section>
+  <section><h2 id="title"></h2><ol id="lines"></ol>
+    <p class="hint" id="hidden" hidden>The page is hidden while you remember it.</p></section>
 </main>
 <script>
 const $ = id => document.getElementById(id);
 const LABELS = { got_it:"✓ Got it", missed:"○ Missed", mixed_up:"✗ Mixed up", not_sure:"? Not sure",
-                 supported:"✓ Right", contradicted:"✗ Mixed up" };
+                 supported:"✓ Right", contradicted:"✗ Mixed up",
+                 right:"✓ Remembered", wrong:"○ Not quite", no_answer:"○ Forgotten" };
 const MAX_MS = 25000;  // Saaras accepts up to 30 seconds per clip
 const MAX_PHOTO_SIDE = 2000;
+const STEPS = [1, 3, 7, 16];   // days until Sunao asks again; a right answer moves one step up
+const SILENCE = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=";
+const player = new Audio();    // one shared player: phones only allow sound that began with a tap
 let recorder = null, timer = null, page = null;
 
 function el(tag, className, text) {
@@ -81,75 +103,117 @@ async function api(url, options) {
   const response = await fetch(url, options);
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    throw new Error(typeof body.detail === "string" ? body.detail : "Something went wrong.");
+    const error = new Error(typeof body.detail === "string" ? body.detail : "Something went wrong.");
+    error.status = response.status;
+    throw error;
   }
   return response;
 }
 
+const post = (url, body) => api(url, body instanceof FormData ? { method:"POST", body } : {
+  method:"POST", headers:{ "Content-Type":"application/json" }, body:JSON.stringify(body) });
+const soundFrom = async response => URL.createObjectURL(await response.blob());
+
 function play(url) {
   return new Promise((resolve, reject) => {
-    const audio = new Audio(url);
-    audio.onended = resolve;
-    audio.onerror = () => reject(new Error("Could not play the audio."));
-    audio.play().catch(reject);
+    player.onended = resolve;
+    player.onerror = () => reject(new Error("Could not play the audio."));
+    player.src = url;
+    player.play().catch(reject);
   });
 }
 
-async function start() {
-  $("talk").disabled = true;
-  $("answer").hidden = true;
-  document.querySelectorAll(".proof").forEach(li => li.classList.remove("proof"));
+function hidePage(hide) {  // no peeking while answering
+  $("lines").hidden = hide;
+  $("hidden").hidden = !hide;
+}
+
+function setBusy(busy) {
+  for (const id of ["talk", "recall", "skip", "use", "photo"]) $(id).disabled = busy;
+}
+
+// Play a question, then record until the reader taps the same button again.
+async function listen(button, getQuestion, onAnswer) {
+  player.src = SILENCE;
+  player.play().catch(() => {});  // this tap unlocks sound on phones
+  setBusy(true);
+  const say = text => { (button === $("talk") ? $("status") : $("recallStatus")).textContent = text; };
   let stream;
+  hidePage(true);
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    $("status").textContent = "Listen to the question…";
-    await play(`/api/question/${page.id}`);
+    stream = await navigator.mediaDevices.getUserMedia({ audio:true });
+    say("Listen to the question…");
+    await play(await getQuestion());
     const chunks = [];
     recorder = new MediaRecorder(stream);
+    recorder.button = button;
     recorder.ondataavailable = e => chunks.push(e.data);
-    recorder.onstop = () => {
+    recorder.onstop = async () => {
       stream.getTracks().forEach(t => t.stop());
-      const blob = new Blob(chunks, { type: recorder.mimeType });
+      const blob = new Blob(chunks, { type:recorder.mimeType });
       recorder = null;
-      send(blob);
+      say("Checking against the page…");
+      try { await onAnswer(blob); }
+      catch (error) { say(error.message); }
+      hidePage(false);
+      button.textContent = button === $("talk") ? "Try again" : "Ask me a question";
+      setBusy(false);
+      showRemember();
     };
     recorder.start();
     timer = setTimeout(stop, MAX_MS);
-    $("talk").textContent = "Done";
-    $("talk").classList.add("recording");
-    $("status").textContent = "Listening…";
+    button.textContent = "Done";
+    button.classList.add("recording");
+    button.disabled = false;
+    say("Listening…");
   } catch (error) {
     stream?.getTracks().forEach(t => t.stop());
-    $("status").textContent = error.name === "NotAllowedError"
-      ? "Please allow the microphone, then try again." : error.message;
+    hidePage(false);
+    say(error.name === "NotAllowedError" ? "Please allow the microphone, then try again." : error.message);
+    setBusy(false);
   }
-  $("talk").disabled = false;
 }
 
 function stop() {
   clearTimeout(timer);
-  $("talk").disabled = true;
-  $("talk").classList.remove("recording");
+  recorder.button.disabled = true;
+  recorder.button.classList.remove("recording");
   recorder.stop();
 }
 
-async function send(blob) {
-  $("status").textContent = "Checking against the page…";
-  try {
+// Speak the reply. The text is already on screen, so a blocked sound is not an error.
+const reply = data => play(`data:audio/wav;base64,${data.feedback_audio}`).catch(() => {});
+
+async function pageQuestion() {
+  try { return await soundFrom(await api(`/api/question/${page.id}`)); }
+  catch (error) {
+    if (error.status !== 404) throw error;
+    // The server restarted and forgot this page, but we still have its text
+    setPage(await addPage(page.lines.join("\n"), page.language));
+    return soundFrom(await api(`/api/question/${page.id}`));
+  }
+}
+
+function startRetelling() {
+  $("answer").hidden = true;
+  document.querySelectorAll(".proof").forEach(li => li.classList.remove("proof"));
+  listen($("talk"), pageQuestion, async blob => {
     const form = new FormData();
     form.append("audio", blob, "retelling");
     form.append("page_id", page.id);
-    const data = await (await api("/api/retell", { method:"POST", body:form })).json();
+    const data = await (await post("/api/retell", form)).json();
     show(data);
-    await play(`data:audio/wav;base64,${data.feedback_audio}`);
-  } catch (error) {
-    $("status").textContent = error.message;
-  }
-  $("talk").textContent = "Try again";
-  $("talk").disabled = false;
+    const { title, language, id } = page;
+    const saved = post("/api/recall/questions", { page_id:id, transcript:data.transcript })
+      .then(r => r.json()).then(questions => remember(questions, title, language))
+      .catch(() => {});  // questions for later are a bonus: never spoil the feedback
+    await reply(data);
+    await saved;
+  });
 }
 
 function show(data) {
+  hidePage(false);  // show the proof before the feedback is spoken
   $("transcript").textContent = data.transcript;
   $("status").textContent = data.feedback;
   const claims = data.claims.filter(c => c.verdict in LABELS && c.verdict !== "not_sure");
@@ -174,6 +238,72 @@ function show(data) {
   $("answer").hidden = false;
 }
 
+// ---- Asking again later. Everything is kept in this browser. ----
+
+const load = (key, fallback) => { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; } };
+const save = (key, value) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* private mode */ } };
+const items = () => load("sunao.recall", []);
+// Days since 1970 in the reader's own time zone, plus any days skipped in the demo
+const today = () => Math.floor((Date.now() - new Date().getTimezoneOffset() * 60000) / 86400000) + load("sunao.skipped", 0);
+const inDays = days => days <= 0 ? "now" : days === 1 ? "tomorrow" : `in ${days} days`;
+
+function remember(questions, title, language) {
+  const sources = new Set(questions.map(q => q.source));
+  const added = questions.map(q => ({ ...q, title, language, step:0, due:today() + STEPS[0] }));
+  save("sunao.recall", [...items().filter(i => !sources.has(i.source)), ...added]);
+  showRemember();
+}
+
+function showRemember() {
+  const all = items().sort((a, b) => a.due - b.due);
+  const ready = all.filter(i => i.due <= today()).length;
+  $("remember").hidden = !all.length && !$("recalled").children.length;
+  $("due").textContent = !all.length ? "Nothing left to ask. Well done!"
+    : ready ? `${ready} question${ready > 1 ? "s" : ""} ready for you.`
+    : `${all.length} question${all.length > 1 ? "s" : ""} saved. Sunao will ask you ${inDays(all[0].due - today())}.`;
+  $("recall").hidden = !ready;
+  $("skip").hidden = !all.length || ready > 0;
+  $("questions").parentElement.hidden = !all.length;
+  $("questions").replaceChildren(...all.map(i => el("li", "", `${i.question} (${inDays(i.due - today())})`)));
+}
+
+function startRecall() {
+  const item = items().sort((a, b) => a.due - b.due)[0];
+  $("recalled").replaceChildren(el("p", "", item.question));
+  listen($("recall"), async () => soundFrom(await post("/api/recall/ask", { question:item.question, language:item.language })),
+    async blob => {
+      const form = new FormData();
+      form.append("audio", blob, "answer");
+      for (const key of ["language", "question", "answer", "source"]) form.append(key, item[key]);
+      const data = await (await post("/api/recall/answer", form)).json();
+      const step = data.verdict === "right" ? item.step + 1 : data.verdict === "not_sure" ? item.step : 0;
+      const days = data.verdict === "right" ? STEPS[step] : STEPS[0];
+      const others = items().filter(i => i.source !== item.source);
+      // A right answer after the last step means it is remembered for good
+      save("sunao.recall", days ? [...others, { ...item, step, due:today() + days }] : others);
+      const row = el("div", `result ${data.verdict}`, "");
+      row.append(el("span", "tag", LABELS[data.verdict]), ` · ${item.question}`, el("div", "", `You said: ${data.transcript}`));
+      if (data.verdict !== "right") row.append(el("div", "source", item.source));
+      row.append(el("div", "hint", days ? `Sunao will ask again ${inDays(days)}.` : "Remembered for good."));
+      $("recalled").replaceChildren(row);
+      $("recallStatus").textContent = "";
+      showRemember();
+      await reply(data);
+    });
+}
+
+$("skip").onclick = () => {
+  const next = Math.min(...items().map(i => i.due));
+  save("sunao.skipped", load("sunao.skipped", 0) + Math.max(0, next - today()));
+  $("recalled").replaceChildren();
+  showRemember();
+};
+$("forget").onclick = () => {
+  save("sunao.recall", []); save("sunao.skipped", 0);
+  $("recalled").replaceChildren();
+  showRemember();
+};
+
 function setPage(newPage) {
   page = newPage;
   $("title").textContent = [page.title, page.author].filter(Boolean).join(" · ");
@@ -196,33 +326,38 @@ async function toJpeg(file) {
 }
 
 async function addStep(message, work) {
-  $("use").disabled = $("photo").disabled = true;
+  setBusy(true);
   $("addStatus").textContent = message;
   try { $("addStatus").textContent = await work(); }
   catch (error) { $("addStatus").textContent = error.message; }
-  $("use").disabled = $("photo").disabled = false;
+  setBusy(false);
 }
 
 $("photo").onchange = () => $("photo").files[0] && addStep("Reading your page…", async () => {
   const form = new FormData();
   form.append("image", await toJpeg($("photo").files[0]), "page.jpg");
   form.append("language", $("language").value);
-  $("text").value = (await (await api("/api/photo", { method:"POST", body:form })).json()).text;
+  $("text").value = (await (await post("/api/photo", form)).json()).text;
   return "Check the text, then use this page.";
 });
 
-$("use").onclick = () => addStep("Finding what is worth remembering…", async () => {
+async function addPage(text, language) {
   const form = new FormData();
-  form.append("text", $("text").value);
-  form.append("language", $("language").value);
-  setPage(await (await api("/api/pages", { method:"POST", body:form })).json());
+  form.append("text", text);
+  form.append("language", language);
+  return (await post("/api/pages", form)).json();
+}
+
+$("use").onclick = () => addStep("Finding what is worth remembering…", async () => {
+  setPage(await addPage($("text").value, $("language").value));
   $("add").open = false;
-  $("talk").focus();
   scrollTo({ top:0 });
   return "";
 });
 
-$("talk").onclick = () => recorder ? stop() : start();
+$("talk").onclick = () => recorder ? stop() : startRetelling();
+$("recall").onclick = () => recorder ? stop() : startRecall();
+showRemember();
 $("talk").disabled = true;
 Promise.all([api("/api/languages"), api("/api/sample")])
   .then(responses => Promise.all(responses.map(r => r.json())))
