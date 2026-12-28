@@ -12,8 +12,17 @@ Built for the Sarvam Year-End Hackathon, Resolution 01: Read More Books.
 3. Sunao asks, aloud, "अच्छा, फिर क्या हुआ?" and you retell the page in your own words.
 4. Everything you said is checked against the whole page, and each key point is marked got it, missed, mixed up or not sure. If you mixed something up, Sunao shows and
    reads out the book's own line. That line always comes from the page, never from a model.
-5. What you missed or mixed up is saved in your browser. Sunao asks you again after 1, 3, 7 and 16 days, and only
-   about those points. "Demo: skip ahead" jumps to the next review.
+5. What you missed or mixed up becomes up to 4 short questions, saved in your browser. Prism checks each answer
+   against the book's line first.
+6. Sunao asks one aloud the next day, and you answer by voice:
+   - **Right:** it asks again after 3, then 7, then 16 days. After that, the point is remembered for good.
+   - **Wrong, or "I don't remember":** it says "कोई बात नहीं" (no problem), reads out the book's own line, and asks
+     again the next day.
+   - **Not sure:** if Prism is not sure about your answer, Sunao does not mark it wrong. It reads out the line and asks
+     again the next day.
+
+**Try it without waiting:** retell the *Idgah* page but leave something out, press "Demo: skip ahead to that day",
+then answer "मुझे याद नहीं" (I don't remember).
 
 ```mermaid
 flowchart LR
@@ -78,6 +87,8 @@ Needs Python 3.12 or newer (built on 3.14).
 4. `uvicorn app:app --reload`, then open http://localhost:8000 and allow the microphone.
 
 `python check_decide.py` checks the rule that says "not sure" instead of guessing.
+
+If Sarvam is busy, Sunao waits and tries again by itself.
 
 ## Deploy
 
