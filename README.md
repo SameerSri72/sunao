@@ -10,8 +10,9 @@ Built for the Sarvam Year-End Hackathon, Resolution 01: Read More Books.
 1. Photograph a page you just read, or start with the built-in scene from Premchand's *Idgah*.
 2. Fix any reading mistakes in the text.
 3. Sunao asks, aloud, "अच्छा, फिर क्या हुआ?" and you retell the page in your own words.
-4. Everything you said is checked against the whole page, and each key point is marked got it, missed, mixed up or not sure. If you mixed something up, Sunao shows and
-   reads out the book's own line. That line always comes from the page, never from a model.
+4. What you said is checked against the page, and each key point is marked got it, missed, mixed up or not sure.
+   If you mixed something up, Sunao shows and reads out the book's own line. That line always comes from the page,
+   never from a model.
 5. What you missed or mixed up becomes up to 4 short questions, saved in your browser. Prism checks each answer
    against the book's line first.
 6. Sunao asks one aloud the next day, and you answer by voice:
